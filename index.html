@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>1-BIT DESERT RUNNER</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html { height: 100%; }
+
+  body {
+    height: 100%;
+    overflow: hidden;
+    background: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    /* No text is rendered by the DOM -- everything lives on the canvas -- but
+       kill any selection/highlight so tapping to jump never selects anything. */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  /* The canvas backing store is a fixed 320x120 grid; CSS scales it up by an
+     integer factor only. `pixelated` is what keeps the upscale crisp -- without
+     it the browser bilinear-filters and invents gray pixels. */
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    -ms-interpolation-mode: nearest-neighbor;
+    display: block;
+    border: 2px solid #000;
+  }
+</style>
+</head>
+<body>
+<canvas id="screen" width="320" height="120"></canvas>
+
+<script>
+(function () {
+'use strict';
+
+/* ==========================================================================
+   §1  CONFIG -- every tunable lives here
+   ========================================================================== */
+
+const CFG = {
+  W: 320,               // logical canvas width  (pixels, 1 logical px = 1 unit)
+  H: 120,               // logical canvas height
+  GROUND_Y: 100,        // y of the horizon line; sprites sit their bottom here
+  DINO_X: 24,           // dino's fixed x position
+
+  STEP: 1 / 60,         // fixed physics timestep (seconds)
+  // Clamp on frame delta. Guards the spiral of death, and keeps a browser hitch
+  // (tab throttle, GC pause) from fast-forwarding the world into a cactus --
+  // after a stall the game resumes rather than catching up.
+  MAX_FRAME: 0.1,
+
+  GRAVITY: 1500,        // px/s^2
+  JUMP_V: -390,         // px/s  -> ~0.52s airtime, ~51px peak
+  JUMP_CUT: 0.4,        // releasing jump during ascent scales vy by this
+
+  SPEED_START: 120,     // px/s at the start of a run
+  SPEED_MAX: 340,       // px/s cap
+  SPEED_RAMP: 1.6,      // px/s added per second survived
+  ATTRACT_SPEED: 60,    // background scroll on the title screen
+
+  // Gap = free space between one obstacle's right edge and the next one's left.
+  // GAP_FLOOR is an absolute minimum derived from speed, so no matter how far
+  // the difficulty ramps, every spawn stays clearable.
+  gapFloor: s => s * 0.60 + 34,
+  gapCeil:  s => s * 1.30 + 70,
+  TIGHTEN_TIME: 90,     // seconds over which the random slack compresses
+  TIGHTEN_MIN: 0.35,    // slack multiplier at full difficulty
+
+  SCORE_DIV: 10,        // px travelled per point
+  MILESTONE: 100,       // blink the score every N points
+  NIGHT_EVERY: 700,     // invert the palette every N points
+  RESTART_LOCK: 0.35,   // s of input lockout after dying
+  RUN_FRAME_PX: 10,     // world px per run-animation frame swap
+  MAX_SCALE: 5,
+  HI_KEY: 'bw-dino-hi'
+};
+
+const BLACK = '#000';
+const WHITE = '#fff';
+
+/* ==========================================================================
+   §2  FONT -- 5x7 bitmap glyphs
+   ==========================================================================
+   Canvas fillText() anti-aliases glyph edges into gray, which would break the
+   strict 1-bit rule. So text is blitted from hand-encoded bitmaps instead:
+   every pixel is either full ink or nothing. */
+
+const GLYPH_W = 5, GLYPH_H = 7, GLYPH_GAP = 1;
+
+const GLYPHS = {
+  '0': [".###.","#...#","#..##","#.#.#","##..#","#...#",".###."],
+  '1': ["..#..",".##..","..#..","..#..","..#..","..#..",".###."],
+  '2': [".###.","#...#","....#","...#.","..#..",".#...","#####"],
+  '3': ["#####","...#.","..#..","...#.","....#","#...#",".###."],
+  '4': ["...#.","..##.",".#.#.","#..#.","#####","...#.","...#."],
+  '5': ["#####","#....","####.","....#","....#","#...#",".###."],
+  '6': ["..##.",".#...","#....","####.","#...#","#...#",".###."],
+  '7': ["#####","....#","...#.","..#..",".#...",".#...",".#..."],
+  '8': [".###.","#...#","#...#",".###.","#...#","#...#",".###."],
+  '9': [".###.","#...#","#...#",".####","....#","...#.",".##.."],
+  'A': [".###.","#...#","#...#","#####","#...#","#...#","#...#"],
+  'B': ["####.","#...#","#...#","####.","#...#","#...#","####."],
+  'C': [".###.","#...#","#....","#....","#....","#...#",".###."],
+  'D': ["###..","#..#.","#...#","#...#","#...#","#..#.","###.."],
+  'E': ["#####","#....","#....","####.","#....","#....","#####"],
+  'F': ["#####","#....","#....","####.","#....","#....","#...."],
+  'G': [".###.","#...#","#....","#.###","#...#","#...#",".####"],
+  'H': ["#...#","#...#","#...#","#####","#...#","#...#","#...#"],
+  'I': [".###.","..#..","..#..","..#..","..#..","..#..",".###."],
+  'J': ["..###","...#.","...#.","...#.","...#.","#..#.",".##.."],
+  'K': ["#...#","#..#.","#.#..","##...","#.#..","#..#.","#...#"],
+  'L': ["#....","#....","#....","#....","#....","#....","#####"],
+  'M': ["#...#","##.##","#.#.#","#.#.#","#...#","#...#","#...#"],
+  'N': ["#...#","#...#","##..#","#.#.#","#..##","#...#","#...#"],
+  'O': [".###.","#...#","#...#","#...#","#...#","#...#",".###."],
+  'P': ["####.","#...#","#...#","####.","#....","#....","#...."],
+  'Q': [".###.","#...#","#...#","#...#","#.#.#","#..#.",".##.#"],
+  'R': ["####.","#...#","#...#","####.","#.#..","#..#.","#...#"],
+  'S': [".####","#....","#....",".###.","....#","....#","####."],
+  'T': ["#####","..#..","..#..","..#..","..#..","..#..","..#.."],
+  'U': ["#...#","#...#","#...#","#...#","#...#","#...#",".###."],
+  'V': ["#...#","#...#","#...#","#...#","#...#",".#.#.","..#.."],
+  'W': ["#...#","#...#","#...#","#.#.#","#.#.#","##.##","#...#"],
+  'X': ["#...#","#...#",".#.#.","..#..",".#.#.","#...#","#...#"],
+  'Y': ["#...#","#...#",".#.#.","..#..","..#..","..#..","..#.."],
+  'Z': ["#####","....#","...#.","..#..",".#...","#....","#####"],
+  ' ': [".....",".....",".....",".....",".....",".....","....."],
+  '.': [".....",".....",".....",".....",".....","..##.","..##."],
+  '!': ["..#..","..#..","..#..","..#..","..#..",".....","..#.."],
+  '-': [".....",".....",".....","#####",".....",".....","....."],
+  ':': [".....","..##.","..##.",".....","..##.","..##.","....."],
+  '/': ["....#","....#","...#.","..#..",".#...","#....","#...."]
+};
+
+function textWidth(str, scale) {
+  scale = scale || 1;
+  if (!str.length) return 0;
+  return (str.length * (GLYPH_W + GLYPH_GAP) - GLYPH_GAP) * scale;
+}
+
+function drawText(ctx, str, x, y, scale, color) {
+  scale = scale || 1;
+  ctx.fillStyle = color;
+  str = String(str).toUpperCase();
+  let cx = x;
+  for (let i = 0; i < str.length; i++) {
+    const g = GLYPHS[str[i]];
+    if (g) {
+      for (let r = 0; r < GLYPH_H; r++) {
+        const row = g[r];
+        for (let c = 0; c < GLYPH_W; c++) {
+          if (row[c] === '#') ctx.fillRect(cx + c * scale, y + r * scale, scale, scale);
+        }
+      }
+    }
+    cx += (GLYPH_W + GLYPH_GAP) * scale;
+  }
+}
+
+function drawTextCentered(ctx, str, y, scale, color) {
+  drawText(ctx, str, Math.round((CFG.W - textWidth(String(str), scale)) / 2), y, scale, color);
+}
+
+/* ==========================================================================
+   §3  SPRITES -- string art, baked to offscreen canvases in both inks
+   ========================================================================== */
+
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.imageSmoothingEnabled = false;
+  return c;
+}
+
+/* Recolour every opaque pixel of `src`. Our pixels are always fully opaque or
+   fully transparent, so source-in swaps the ink without producing any blend. */
+function recolor(src, color) {
+  const c = makeCanvas(src.width, src.height);
+  const x = c.getContext('2d');
+  x.drawImage(src, 0, 0);
+  x.globalCompositeOperation = 'source-in';
+  x.fillStyle = color;
+  x.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+/* Bake a drawing (done in black on transparent) into a day/night sprite pair. */
+function bake(w, h, drawFn) {
+  const c = makeCanvas(w, h);
+  const x = c.getContext('2d');
+  x.fillStyle = BLACK;
+  drawFn(x);
+  return { w: w, h: h, day: c, night: recolor(c, WHITE) };
+}
+
+/* rows: array of equal-length strings, 'X' = ink. hit: optional inset box. */
+function bakeSprite(rows, hit) {
+  const h = rows.length, w = rows[0].length;
+  const s = bake(w, h, x => {
+    for (let r = 0; r < h; r++) {
+      for (let c = 0; c < w; c++) {
+        if (rows[r][c] === 'X') x.fillRect(c, r, 1, 1);
+      }
+    }
+  });
+  s.hit = hit || { x: 0, y: 0, w: w, h: h };
+  return s;
+}
+
+/* Stamp several baked sprites side by side, bottom-aligned, into one sprite. */
+function composeSprite(parts, inset) {
+  const w = Math.max.apply(null, parts.map(p => p.x + p.s.w));
+  const h = Math.max.apply(null, parts.map(p => p.s.h));
+  const s = bake(w, h, x => {
+    for (const p of parts) x.drawImage(p.s.day, p.x, h - p.s.h);
+  });
+  const i = inset || 1;
+  s.hit = { x: i, y: i, w: w - i * 2, h: h - i };
+  return s;
+}
+
+/* Pixel circle -- generated by a per-pixel distance test rather than arc(), so
+   the edge is a hard staircase with no anti-aliased fringe. */
+function bakeDisc(size, opts) {
+  const r = size / 2 - 0.5, cx = r, cy = r;
+  return bake(size, size, x => {
+    for (let py = 0; py < size; py++) {
+      for (let px = 0; px < size; px++) {
+        const d = Math.hypot(px - cx, py - cy);
+        let on = opts.filled ? d <= r : (d <= r && d >= r - 1.6);
+        if (on && opts.biteAt) {
+          const bd = Math.hypot(px - opts.biteAt[0], py - opts.biteAt[1]);
+          if (bd <= opts.biteR) on = false;
+        }
+        if (on) x.fillRect(px, py, 1, 1);
+      }
+    }
+  });
+}
+
+// --- dinosaur: shared upper body, three sets of legs ------------------------
+
+const DINO_UPPER = [
+  "...........XXXXXXX..",
+  "..........XXXXXXXXX.",
+  "..........XXX.XXXXX.",   // eye = the gap at col 13
+  "..........XXXXXXXXX.",
+  "..........XXXXXXXX..",
+  "..........XXXXXXXXX.",
+  "..........XXX.XXX...",   // mouth line
+  "X.........XXXXXX....",
+  "XX........XXXXX.....",
+  "XXX....XXXXXXXX.....",
+  "XXXX..XXXXXXXXXX....",
+  ".XXXXXXXXXXXXXXXX...",
+  "..XXXXXXXXXXXXXXX...",
+  "...XXXXXXXXXXXXX....",
+  "....XXXXXXXXXXX.....",
+  ".....XXXXXXXXXX.....",
+  "......XXXXXXXXX....."
+];
+
+const DINO_UPPER_DEAD = DINO_UPPER.slice();
+DINO_UPPER_DEAD[2] = "..........XXXXXXXXX.";   // eye shut
+DINO_UPPER_DEAD[6] = "..........XX..XXX...";   // jaw slack
+
+const LEGS_RUN_A = [                            // rear leg planted, front lifted
+  "......XXX.XXXX......",
+  "......XX..XXX.......",
+  "......XX...XX.......",
+  "......XX............",
+  ".....XXXX..........."
+];
+
+const LEGS_RUN_B = [                            // front leg planted, rear lifted
+  "......XXX.XXXX......",
+  "......XX..XXX.......",
+  "......XX...XX.......",
+  "...........XX.......",
+  "..........XXXX......"
+];
+
+const LEGS_JUMP = [                             // both legs kicked out mid-air
+  "......XXXXXXXX......",
+  "......XX...XXX......",
+  ".....XXX....XX......",
+  "....XXXX....XX......",
+  "...XXXX.....XXXX...."
+];
+
+const LEGS_DEAD = [                             // sprawled
+  "......XXXXXXXX......",
+  "......XX...XXX......",
+  ".....XX.....XX......",
+  "....XXX.....XXX.....",
+  "...XXXX.....XXXX...."
+];
+
+// Forgiving hitbox: excludes the thin tail and the sprite's outer fringe.
+const DINO_HIT = { x: 4, y: 2, w: 13, h: 19 };
+
+const SPR = {};
+SPR.dinoRunA = bakeSprite(DINO_UPPER.concat(LEGS_RUN_A), DINO_HIT);
+SPR.dinoRunB = bakeSprite(DINO_UPPER.concat(LEGS_RUN_B), DINO_HIT);
+SPR.dinoJump = bakeSprite(DINO_UPPER.concat(LEGS_JUMP), DINO_HIT);
+SPR.dinoDead = bakeSprite(DINO_UPPER_DEAD.concat(LEGS_DEAD), DINO_HIT);
+
+// --- cacti ------------------------------------------------------------------
+
+const CACTUS_TINY = [
+  "...XX.", "...XX.", "...XX.", "...XX.",
+  "XX.XX.", "XX.XX.", "XX.XX.", "XXXXX.",
+  "...XX.", "...XX.", "...XX.", "...XX.",
+  "...XX.", "...XX.", "...XX.", "...XX.",
+  "...XX.", "...XX."
+];
+
+const CACTUS_SMALL = [
+  "....XX....", "....XX....", "....XX....",
+  "....XX.XX.", "....XX.XX.",
+  ".XX.XX.XX.", ".XX.XX.XX.",
+  ".XX.XXXXX.",              // right elbow
+  ".XX.XX....",
+  ".XXXXX....",              // left elbow
+  "....XX....", "....XX....", "....XX....", "....XX....",
+  "....XX....", "....XX....", "....XX....", "....XX....",
+  "....XX....", "....XX....", "....XX....", "....XX...."
+];
+
+const CACTUS_TALL = [
+  "....XXX.....", "....XXX.....", "....XXX.....",
+  "....XXX.XX..", "....XXX.XX..", "....XXX.XX..",
+  ".XX.XXX.XX..", ".XX.XXX.XX..",
+  ".XX.XXXXXX..",            // right elbow
+  ".XX.XXX.....", ".XX.XXX.....",
+  ".XXXXXX.....",            // left elbow
+  "....XXX.....", "....XXX.....", "....XXX.....", "....XXX.....",
+  "....XXX.....", "....XXX.....", "....XXX.....", "....XXX.....",
+  "....XXX.....", "....XXX.....", "....XXX.....", "....XXX.....",
+  "....XXX.....", "....XXX....."
+];
+
+const sprTiny  = bakeSprite(CACTUS_TINY);
+const sprSmall = bakeSprite(CACTUS_SMALL);
+const sprTall  = bakeSprite(CACTUS_TALL);
+
+SPR.cactusSmall  = bakeSprite(CACTUS_SMALL, { x: 1, y: 1, w: 8, h: 21 });
+SPR.cactusTall   = bakeSprite(CACTUS_TALL,  { x: 1, y: 1, w: 10, h: 25 });
+SPR.cactusDouble = composeSprite([{ s: sprTiny, x: 0 }, { s: sprSmall, x: 7 }]);
+SPR.cactusTriple = composeSprite([{ s: sprTiny, x: 0 }, { s: sprSmall, x: 7 }, { s: sprTiny, x: 18 }]);
+
+SPR.sun  = bakeDisc(15, { filled: false });
+SPR.moon = bakeDisc(15, { filled: true, biteAt: [11, 4], biteR: 7 });
+
+/* Obstacle table. `from` is the score at which the variant starts appearing,
+   so the run opens with lone cacti and grows more varied as it goes. */
+const OBSTACLES = [
+  { spr: SPR.cactusSmall,  from: 0 },
+  { spr: SPR.cactusTall,   from: 40 },
+  { spr: SPR.cactusDouble, from: 80 },
+  { spr: SPR.cactusTriple, from: 180 }
+];
+
+/* ==========================================================================
+   §4  BACKGROUND -- parallax layers, baked once
+   ========================================================================== */
+
+/* Deterministic PRNG so the baked scenery is identical every load. */
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/* Dune crest as a sum of sines whose frequencies are integer multiples of the
+   layer width, which is what makes the baked strip tile seamlessly. */
+function duneHeight(x, w, base, waves) {
+  let y = base;
+  for (const wv of waves) {
+    y += Math.sin((x / w) * Math.PI * 2 * wv.k + wv.p) * wv.a;
+  }
+  return y;
+}
+
+function bakeDunes(w, h, base, waves, dither) {
+  return bake(w, h, x => {
+    for (let px = 0; px < w; px++) {
+      const crest = Math.round(duneHeight(px, w, base, waves));
+      x.fillRect(px, crest, 1, 1);                       // 1px crest line
+      if (dither) {
+        // Sparse ordered dither below the crest. Still strictly 1-bit -- every
+        // pixel is pure ink or pure paper; only the density suggests depth.
+        for (let py = crest + 2; py < h; py++) {
+          if ((px + py * 3) % 13 === 0) x.fillRect(px, py, 1, 1);
+        }
+      }
+    }
+  });
+}
+
+const LAYER_FAR_W = 640, LAYER_MID_W = 480, LAYER_NEAR_W = 320;
+const HORIZON_H = 34;                                     // strip height above ground
+
+const FAR_WAVES = [{ k: 1, a: 7, p: 0.3 }, { k: 2, a: 4, p: 1.9 }, { k: 5, a: 2, p: 4.1 }];
+const MID_WAVES = [{ k: 2, a: 5, p: 2.4 }, { k: 3, a: 3, p: 0.7 }, { k: 7, a: 2, p: 5.2 }];
+
+const LAYER_FAR = bakeDunes(LAYER_FAR_W, HORIZON_H, 14, FAR_WAVES, false);
+
+/* Mid layer: dunes plus distant cactus silhouettes standing on the crest. */
+const LAYER_MID = (function () {
+  const dunes = bakeDunes(LAYER_MID_W, HORIZON_H, 22, MID_WAVES, true);
+  const rng = makeRng(20260728);
+  return bake(LAYER_MID_W, HORIZON_H, x => {
+    x.drawImage(dunes.day, 0, 0);
+    let px = 12;
+    while (px < LAYER_MID_W - 12) {
+      const crest = Math.round(duneHeight(px, LAYER_MID_W, 22, MID_WAVES));
+      const tall = 5 + Math.floor(rng() * 5);
+      x.fillRect(px, crest - tall, 1, tall);              // trunk
+      // Arms elbow out from the trunk then rise -- horizontal joint first,
+      // vertical above it, or they read as crosses instead of cacti.
+      if (rng() < 0.8) {                                  // left arm
+        const jy = crest - 2 - Math.floor(rng() * 2);
+        const up = 2 + Math.floor(rng() * 2);
+        x.fillRect(px - 2, jy, 3, 1);
+        x.fillRect(px - 2, jy - up, 1, up);
+      }
+      if (rng() < 0.8) {                                  // right arm
+        const jy = crest - 3 - Math.floor(rng() * 2);
+        const up = 2 + Math.floor(rng() * 2);
+        x.fillRect(px, jy, 3, 1);
+        x.fillRect(px + 2, jy - up, 1, up);
+      }
+      px += 14 + Math.floor(rng() * 34);
+    }
+  });
+})();
+
+/* Near layer: the horizon line the dino and cacti actually run along, plus
+   foreground grit scrolling at full world speed. */
+const GROUND_H = CFG.H - CFG.GROUND_Y;
+const LAYER_NEAR = (function () {
+  const rng = makeRng(991177);
+  return bake(LAYER_NEAR_W, GROUND_H, x => {
+    x.fillRect(0, 0, LAYER_NEAR_W, 1);                    // the horizon itself
+    for (let i = 0; i < 46; i++) {
+      const px = Math.floor(rng() * LAYER_NEAR_W);
+      const py = 3 + Math.floor(rng() * (GROUND_H - 4));
+      const len = 1 + Math.floor(rng() * 3);
+      x.fillRect(px, py, len, 1);                         // pebble / dash
+      if (rng() < 0.25) x.fillRect(px, py - 1, 1, 1);
+    }
+  });
+})();
+
+function drawLayer(ctx, layer, offset, y) {
+  const img = night ? layer.night : layer.day;
+  const w = layer.w;
+  let ox = -(offset % w);
+  if (ox > 0) ox -= w;
+  for (let x = ox; x < CFG.W; x += w) ctx.drawImage(img, Math.round(x), y);
+}
+
+/* ==========================================================================
+   §5  INPUT
+   ========================================================================== */
+
+const input = { jump: false, held: false, retry: false };
+
+function pressJump() { input.jump = true; input.held = true; }
+function releaseJump() { input.held = false; }
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.key === ' ' || e.code === 'ArrowUp') {
+    e.preventDefault();               // stop the page scrolling on Space
+    if (!e.repeat) pressJump();
+  } else if (e.code === 'KeyR') {
+    input.retry = true;
+  }
+}, { passive: false });
+
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.key === ' ' || e.code === 'ArrowUp') releaseJump();
+});
+
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+canvas.addEventListener('mousedown', e => { e.preventDefault(); pressJump(); });
+window.addEventListener('mouseup', releaseJump);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); pressJump(); }, { passive: false });
+window.addEventListener('touchend', e => { e.preventDefault(); releaseJump(); }, { passive: false });
+
+/* ==========================================================================
+   §6  ENTITIES + GAME STATE
+   ========================================================================== */
+
+const START = 'START', PLAY = 'PLAY', OVER = 'OVER';
+
+let state = START;
+let night = false;
+
+const dino = { y: 0, vy: 0, grounded: true };
+
+let obstacles = [];
+let bgDist = 0;          // never resets -- keeps the scenery scrolling forever
+let distance = 0;        // resets each run, drives the score
+let elapsed = 0;         // seconds survived this run
+let speed = CFG.SPEED_START;
+let nextSpawnIn = 0;     // world px until the next obstacle enters
+let score = 0;
+let hiScore = loadHi();
+let newBest = false;
+let flashTimer = 0;      // score blink after a milestone
+let nightMark = 0;
+let lockTimer = 0;       // input lockout after dying
+let retryRequested = false;  // latched so a press during the lockout isn't lost
+let blink = 0;           // drives blinking prompts
+
+function loadHi() {
+  try { return parseInt(localStorage.getItem(CFG.HI_KEY), 10) || 0; }
+  catch (e) { return 0; }                 // localStorage can throw under file://
+}
+
+function saveHi(v) {
+  try { localStorage.setItem(CFG.HI_KEY, String(v)); } catch (e) { /* non-fatal */ }
+}
+
+function groundedY(spr) { return CFG.GROUND_Y - spr.h; }
+
+function resetRun() {
+  obstacles = [];
+  distance = 0;
+  elapsed = 0;
+  speed = CFG.SPEED_START;
+  score = 0;
+  newBest = false;
+  flashTimer = 0;
+  nightMark = 0;
+  night = false;
+  applyPalette();
+  dino.y = groundedY(SPR.dinoRunA);
+  dino.vy = 0;
+  dino.grounded = true;
+  nextSpawnIn = 140;                      // a beat of clear road before cactus #1
+}
+
+function startGame() {
+  resetRun();
+  state = PLAY;
+}
+
+function die() {
+  state = OVER;
+  lockTimer = CFG.RESTART_LOCK;
+  retryRequested = false;
+  if (score > hiScore) { hiScore = score; newBest = true; saveHi(hiScore); }
+}
+
+/* ==========================================================================
+   §7  SPAWNING
+   ==========================================================================
+   Gaps are measured in world distance between obstacle edges, not in seconds,
+   so spacing stays meaningful as speed ramps. The floor is computed from the
+   current speed, which keeps every gap clearable no matter how tight the
+   difficulty gets -- the ramp only ever eats into the random slack above it. */
+
+function pickObstacle() {
+  const pool = OBSTACLES.filter(o => score >= o.from);
+  return pool[Math.floor(Math.random() * pool.length)].spr;
+}
+
+function nextGap() {
+  const floor = CFG.gapFloor(speed);
+  const ceil = CFG.gapCeil(speed);
+  const t = Math.min(elapsed / CFG.TIGHTEN_TIME, 1);
+  const tighten = 1 + (CFG.TIGHTEN_MIN - 1) * t;
+  return floor + Math.random() * (ceil - floor) * tighten;
+}
+
+function spawn() {
+  const spr = pickObstacle();
+  obstacles.push({ spr: spr, x: CFG.W + 4, y: CFG.GROUND_Y - spr.h });
+  nextSpawnIn = spr.w + nextGap();
+}
+
+/* ==========================================================================
+   §8  COLLISION
+   ========================================================================== */
+
+function hitBox(e) {
+  const h = e.spr.hit;
+  return { x: e.x + h.x, y: e.y + h.y, w: h.w, h: h.h };
+}
+
+function overlaps(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function checkCollisions() {
+  const d = hitBox({ spr: SPR.dinoRunA, x: CFG.DINO_X, y: dino.y });
+  for (const o of obstacles) {
+    if (o.x > CFG.DINO_X + SPR.dinoRunA.w) break;   // obstacles are left-to-right
+    if (overlaps(d, hitBox(o))) return true;
+  }
+  return false;
+}
+
+/* ==========================================================================
+   §9  UPDATE
+   ========================================================================== */
+
+function stepDino(dt) {
+  if (input.jump && dino.grounded) {
+    dino.vy = CFG.JUMP_V;
+    dino.grounded = false;
+  }
+  // Variable jump height: let go early for a short hop, hold for a full one.
+  if (!input.held && dino.vy < 0) dino.vy *= CFG.JUMP_CUT;
+
+  dino.vy += CFG.GRAVITY * dt;
+  dino.y += dino.vy * dt;
+
+  const floorY = groundedY(SPR.dinoRunA);
+  if (dino.y >= floorY) {
+    dino.y = floorY;
+    dino.vy = 0;
+    dino.grounded = true;
+  }
+}
+
+function applyPalette() {
+  const paper = night ? BLACK : WHITE;
+  const ink = night ? WHITE : BLACK;
+  document.body.style.background = paper;
+  canvas.style.borderColor = ink;
+}
+
+function updateStart(dt) {
+  bgDist += CFG.ATTRACT_SPEED * dt;
+  blink += dt;
+  if (input.jump) startGame();
+}
+
+function updatePlay(dt) {
+  elapsed += dt;
+  speed = Math.min(CFG.SPEED_MAX, CFG.SPEED_START + CFG.SPEED_RAMP * elapsed);
+
+  const moved = speed * dt;
+  distance += moved;
+  bgDist += moved;
+
+  stepDino(dt);
+
+  for (const o of obstacles) o.x -= moved;
+  while (obstacles.length && obstacles[0].x + obstacles[0].spr.w < -8) obstacles.shift();
+
+  nextSpawnIn -= moved;
+  if (nextSpawnIn <= 0) spawn();
+
+  const prev = score;
+  score = Math.floor(distance / CFG.SCORE_DIV);
+
+  if (Math.floor(score / CFG.MILESTONE) > Math.floor(prev / CFG.MILESTONE)) {
+    flashTimer = 0.9;
+  }
+
+  if (Math.floor(score / CFG.NIGHT_EVERY) !== nightMark) {
+    nightMark = Math.floor(score / CFG.NIGHT_EVERY);
+    night = !night;
+    applyPalette();
+  }
+
+  if (flashTimer > 0) flashTimer -= dt;
+  blink += dt;
+
+  if (checkCollisions()) die();
+}
+
+function updateOver(dt) {
+  blink += dt;
+  // Latch the request instead of reading input.jump/retry directly -- those
+  // flags get zeroed at the end of every step regardless of state, so a press
+  // that lands during the lockout below would otherwise be silently dropped.
+  retryRequested = retryRequested || input.jump || input.retry;
+  if (lockTimer > 0) { lockTimer -= dt; return; }
+  if (retryRequested) { retryRequested = false; startGame(); }
+}
+
+function update(dt) {
+  if (state === START) updateStart(dt);
+  else if (state === PLAY) updatePlay(dt);
+  else updateOver(dt);
+
+  input.jump = false;      // edge-triggered flags are consumed once per step
+  input.retry = false;
+}
+
+/* ==========================================================================
+   §10  RENDER
+   ========================================================================== */
+
+function ink() { return night ? WHITE : BLACK; }
+function paper() { return night ? BLACK : WHITE; }
+
+function drawSprite(spr, x, y) {
+  ctx.drawImage(night ? spr.night : spr.day, Math.round(x), Math.round(y));
+}
+
+function pad(n, len) {
+  let s = String(Math.max(0, Math.floor(n)));
+  while (s.length < len) s = '0' + s;
+  return s;
+}
+
+function drawScene() {
+  ctx.fillStyle = paper();
+  ctx.fillRect(0, 0, CFG.W, CFG.H);
+
+  // Parked clear of both the HUD line and the overlay panels.
+  drawSprite(night ? SPR.moon : SPR.sun, 288, 16);
+
+  const horizonY = CFG.GROUND_Y - HORIZON_H;
+  drawLayer(ctx, LAYER_FAR, bgDist * 0.15, horizonY);
+  drawLayer(ctx, LAYER_MID, bgDist * 0.4, horizonY);
+  drawLayer(ctx, LAYER_NEAR, bgDist, CFG.GROUND_Y);
+}
+
+function currentDinoSprite() {
+  if (state === OVER) return SPR.dinoDead;
+  if (!dino.grounded) return SPR.dinoJump;
+  return (Math.floor(bgDist / CFG.RUN_FRAME_PX) % 2) ? SPR.dinoRunB : SPR.dinoRunA;
+}
+
+function drawHud() {
+  const y = 6;
+  const scoreStr = pad(score, 5);
+  const showScore = flashTimer <= 0 || Math.floor(flashTimer * 8) % 2 === 0;
+
+  let x = CFG.W - 4 - textWidth(scoreStr, 1);
+  if (showScore) drawText(ctx, scoreStr, x, y, 1, ink());
+
+  if (hiScore > 0) {
+    const hiStr = 'HI ' + pad(hiScore, 5);
+    drawText(ctx, hiStr, x - 10 - textWidth(hiStr, 1), y, 1, ink());
+  }
+}
+
+/* Legible panel behind overlay text -- paper fill plus a 1px ink frame, so it
+   reads cleanly whatever scenery happens to be underneath. */
+function drawPanel(x, y, w, h) {
+  ctx.fillStyle = paper();
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = ink();
+  ctx.fillRect(x, y, w, 1);
+  ctx.fillRect(x, y + h - 1, w, 1);
+  ctx.fillRect(x, y, 1, h);
+  ctx.fillRect(x + w - 1, y, 1, h);
+}
+
+function renderStart() {
+  drawScene();
+  drawSprite(currentDinoSprite(), CFG.DINO_X, groundedY(SPR.dinoRunA));
+
+  drawPanel(46, 20, 228, 46);
+  drawTextCentered(ctx, '1-BIT DESERT RUNNER', 27, 1, ink());
+  drawTextCentered(ctx, 'PRESS SPACE TO JUMP', 41, 1, ink());
+  if (Math.floor(blink * 2) % 2 === 0) {
+    drawTextCentered(ctx, 'SPACE OR CLICK TO BEGIN', 53, 1, ink());
+  }
+
+  if (hiScore > 0) {
+    const hiStr = 'BEST ' + pad(hiScore, 5);
+    drawText(ctx, hiStr, CFG.W - 4 - textWidth(hiStr, 1), 6, 1, ink());
+  }
+}
+
+function renderPlay() {
+  drawScene();
+  for (const o of obstacles) drawSprite(o.spr, o.x, o.y);
+  drawSprite(currentDinoSprite(), CFG.DINO_X, dino.y);
+  drawHud();
+}
+
+function renderOver() {
+  drawScene();
+  for (const o of obstacles) drawSprite(o.spr, o.x, o.y);
+  drawSprite(SPR.dinoDead, CFG.DINO_X, dino.y);
+  drawHud();
+
+  drawPanel(53, 22, 214, 50);
+  drawTextCentered(ctx, 'GAME OVER', 28, 2, ink());
+  drawTextCentered(ctx, newBest ? 'NEW BEST ' + pad(score, 5) : 'SCORE ' + pad(score, 5), 46, 1, ink());
+  if (Math.floor(blink * 2) % 2 === 0) {
+    drawTextCentered(ctx, 'SPACE OR R TO RETRY', 58, 1, ink());
+  }
+}
+
+function render() {
+  if (state === START) renderStart();
+  else if (state === PLAY) renderPlay();
+  else renderOver();
+}
+
+/* ==========================================================================
+   §11  LOOP + INIT
+   ========================================================================== */
+
+function resize() {
+  const scale = Math.max(1, Math.min(
+    Math.floor((window.innerWidth - 8) / CFG.W),
+    Math.floor((window.innerHeight - 8) / CFG.H),
+    CFG.MAX_SCALE
+  ));
+  canvas.style.width = (CFG.W * scale) + 'px';
+  canvas.style.height = (CFG.H * scale) + 'px';
+}
+
+let last = 0, acc = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!last) { last = now; return; }
+  const dt = (now - last) / 1000;
+  last = now;
+
+  // Fixed timestep: physics is identical on 60Hz, 120Hz and 144Hz displays,
+  // which matters because jump arcs and gaps are tuned against a fixed step.
+  acc += Math.min(dt, CFG.MAX_FRAME);
+  while (acc >= CFG.STEP) {
+    update(CFG.STEP);
+    acc -= CFG.STEP;
+  }
+  render();
+}
+
+window.addEventListener('resize', resize);
+resize();
+applyPalette();
+dino.y = groundedY(SPR.dinoRunA);
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
