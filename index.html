@@ -2,8 +2,18 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>1-BIT DESERT RUNNER</title>
+
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Desert Runner">
+
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -16,6 +26,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    /* Keeps the canvas clear of a phone's notch / home-indicator cutouts when
+       installed as a standalone app. */
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+             env(safe-area-inset-bottom) env(safe-area-inset-left);
     /* No text is rendered by the DOM -- everything lives on the canvas -- but
        kill any selection/highlight so tapping to jump never selects anything. */
     -webkit-user-select: none;
@@ -24,19 +38,38 @@
     touch-action: manipulation;
   }
 
-  /* The canvas backing store is a fixed 320x120 grid; CSS scales it up by an
-     integer factor only. `pixelated` is what keeps the upscale crisp -- without
-     it the browser bilinear-filters and invents gray pixels. */
+  /* The canvas backing store is a fixed 320x120 grid; CSS scales it up to fit
+     the viewport. `pixelated` is what keeps the upscale crisp -- without it
+     the browser bilinear-filters and invents gray pixels. */
   canvas {
     image-rendering: pixelated;
     image-rendering: crisp-edges;
     -ms-interpolation-mode: nearest-neighbor;
     display: block;
+  }
+
+  #screen {
+    position: relative;
+    z-index: 1;
     border: 2px solid #000;
+  }
+
+  /* Full-bleed backdrop behind the game canvas. It's an 8x8 pixel backing
+     store stretched to fill the viewport (same crisp-upscale trick as the
+     game canvas), so the space around the game can dither-fade the same way
+     the screen itself does -- a CSS color transition would interpolate
+     through gray, which the strict 1-bit rule doesn't allow. */
+  #backdrop {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 0;
   }
 </style>
 </head>
 <body>
+<canvas id="backdrop" width="8" height="8"></canvas>
 <canvas id="screen" width="320" height="120"></canvas>
 
 <script>
@@ -79,6 +112,7 @@ const CFG = {
   SCORE_DIV: 10,        // px travelled per point
   MILESTONE: 100,       // blink the score every N points
   NIGHT_EVERY: 700,     // invert the palette every N points
+  NIGHT_FADE: 1.2,      // seconds the day/night dither dissolve takes
   RESTART_LOCK: 0.35,   // s of input lockout after dying
   RUN_FRAME_PX: 10,     // world px per run-animation frame swap
   MAX_SCALE: 5,
@@ -500,6 +534,10 @@ const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 ctx.imageSmoothingEnabled = false;
 
+const backdrop = document.getElementById('backdrop');
+const bctx = backdrop.getContext('2d');
+bctx.imageSmoothingEnabled = false;
+
 canvas.addEventListener('mousedown', e => { e.preventDefault(); pressJump(); });
 window.addEventListener('mouseup', releaseJump);
 canvas.addEventListener('touchstart', e => { e.preventDefault(); pressJump(); }, { passive: false });
@@ -527,6 +565,8 @@ let hiScore = loadHi();
 let newBest = false;
 let flashTimer = 0;      // score blink after a milestone
 let nightMark = 0;
+let nightFading = false; // mid dither-dissolve between day and night
+let nightFadeT = 0;      // elapsed seconds into the current fade
 let lockTimer = 0;       // input lockout after dying
 let retryRequested = false;  // latched so a press during the lockout isn't lost
 let blink = 0;           // drives blinking prompts
@@ -551,6 +591,7 @@ function resetRun() {
   newBest = false;
   flashTimer = 0;
   nightMark = 0;
+  nightFading = false;
   night = false;
   applyPalette();
   dino.y = groundedY(SPR.dinoRunA);
@@ -568,6 +609,9 @@ function die() {
   state = OVER;
   lockTimer = CFG.RESTART_LOCK;
   retryRequested = false;
+  // Don't leave the game-over screen frozen mid-dissolve -- snap straight to
+  // whichever palette the fade was heading towards.
+  if (nightFading) { nightFading = false; night = !night; applyPalette(); }
   if (score > hiScore) { hiScore = score; newBest = true; saveHi(hiScore); }
 }
 
@@ -645,9 +689,10 @@ function stepDino(dt) {
 }
 
 function applyPalette() {
-  const paper = night ? BLACK : WHITE;
+  // The page background is owned by the #backdrop canvas (drawn in render())
+  // so it can dither-fade the same way the game screen does; this just sets
+  // the thin frame around the screen, which is too narrow to dither legibly.
   const ink = night ? WHITE : BLACK;
-  document.body.style.background = paper;
   canvas.style.borderColor = ink;
 }
 
@@ -680,10 +725,23 @@ function updatePlay(dt) {
     flashTimer = 0.9;
   }
 
-  if (Math.floor(score / CFG.NIGHT_EVERY) !== nightMark) {
+  // Guarded by !nightFading so a fade in progress always runs to completion --
+  // otherwise crossing a second threshold mid-fade would reset nightFadeT to 0
+  // and the dissolve would never finish. If more than one threshold was
+  // crossed at once, the next one just starts immediately after this finishes.
+  if (!nightFading && Math.floor(score / CFG.NIGHT_EVERY) !== nightMark) {
     nightMark = Math.floor(score / CFG.NIGHT_EVERY);
-    night = !night;
-    applyPalette();
+    nightFading = true;
+    nightFadeT = 0;
+  }
+
+  if (nightFading) {
+    nightFadeT += dt;
+    if (nightFadeT >= CFG.NIGHT_FADE) {
+      nightFading = false;
+      night = !night;
+      applyPalette();
+    }
   }
 
   if (flashTimer > 0) flashTimer -= dt;
@@ -811,10 +869,79 @@ function renderOver() {
   }
 }
 
+/* Day/night swap is a hard color flip, which would either flash instantly or
+   (if blended) produce gray -- neither is allowed under the strict 1-bit rule.
+   Instead we dissolve between palettes with an ordered (Bayer) dither: each
+   frame, invert whichever pixels fall below the current progress threshold in
+   a fixed 8x8 pattern. Every inverted pixel goes from pure white to pure black
+   or vice versa, so the image is 100% binary at every instant of the fade --
+   only the *fraction* of flipped pixels increases smoothly over time. */
+function buildBayer(n) {
+  if (n === 1) return [[0]];
+  const half = buildBayer(n / 2), s = half.length;
+  const full = [];
+  for (let y = 0; y < n; y++) full.push(new Array(n).fill(0));
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const v = half[y][x] * 4;
+      full[y][x] = v;
+      full[y][x + s] = v + 2;
+      full[y + s][x] = v + 3;
+      full[y + s][x + s] = v + 1;
+    }
+  }
+  return full;
+}
+const BAYER = buildBayer(8);        // 8x8 matrix of thresholds, 0..63
+const BAYER_LEVELS = 64;
+
+function applyNightFade(progress) {
+  const img = ctx.getImageData(0, 0, CFG.W, CFG.H);
+  const d = img.data;
+  for (let y = 0; y < CFG.H; y++) {
+    const row = BAYER[y & 7];
+    const rowOff = y * CFG.W;
+    for (let x = 0; x < CFG.W; x++) {
+      const threshold = (row[x & 7] + 0.5) / BAYER_LEVELS;
+      if (progress >= threshold) {
+        const i = (rowOff + x) * 4;
+        d[i] = 255 - d[i];
+        d[i + 1] = 255 - d[i + 1];
+        d[i + 2] = 255 - d[i + 2];
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* Same Bayer thresholds and timing as applyNightFade, just applied to a flat
+   8x8 field instead of a rendered scene -- so the backdrop and the game
+   screen dissolve in lockstep as one continuous sheet of dither. */
+function updateBackdrop() {
+  const paperNow = night ? BLACK : WHITE;
+  if (nightFading) {
+    const target = night ? WHITE : BLACK;
+    const level = Math.min(1, nightFadeT / CFG.NIGHT_FADE) * BAYER_LEVELS;
+    for (let y = 0; y < 8; y++) {
+      const row = BAYER[y];
+      for (let x = 0; x < 8; x++) {
+        bctx.fillStyle = (row[x] + 0.5) <= level ? target : paperNow;
+        bctx.fillRect(x, y, 1, 1);
+      }
+    }
+  } else {
+    bctx.fillStyle = paperNow;
+    bctx.fillRect(0, 0, 8, 8);
+  }
+}
+
 function render() {
   if (state === START) renderStart();
   else if (state === PLAY) renderPlay();
   else renderOver();
+
+  if (nightFading) applyNightFade(Math.min(1, nightFadeT / CFG.NIGHT_FADE));
+  updateBackdrop();
 }
 
 /* ==========================================================================
@@ -822,13 +949,20 @@ function render() {
    ========================================================================== */
 
 function resize() {
-  const scale = Math.max(1, Math.min(
-    Math.floor((window.innerWidth - 8) / CFG.W),
-    Math.floor((window.innerHeight - 8) / CFG.H),
+  // Fractional (not just integer) scale so a phone-width screen isn't stuck
+  // at a tiny 1x letterbox. This stays perfectly crisp: `pixelated` always
+  // samples the nearest source texel with no blending, so every output pixel
+  // is still pure black or pure white regardless of the scale factor -- only
+  // integer scaling would matter if we were averaging colors, which we never do.
+  const margin = 8;
+  const scale = Math.min(
+    (window.innerWidth - margin) / CFG.W,
+    (window.innerHeight - margin) / CFG.H,
     CFG.MAX_SCALE
-  ));
-  canvas.style.width = (CFG.W * scale) + 'px';
-  canvas.style.height = (CFG.H * scale) + 'px';
+  );
+  const clamped = Math.max(0.5, scale);
+  canvas.style.width = (CFG.W * clamped) + 'px';
+  canvas.style.height = (CFG.H * clamped) + 'px';
 }
 
 let last = 0, acc = 0;
@@ -854,6 +988,12 @@ resize();
 applyPalette();
 dino.y = groundedY(SPR.dinoRunA);
 requestAnimationFrame(frame);
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(() => { /* offline support is optional */ });
+  });
+}
 
 })();
 </script>
